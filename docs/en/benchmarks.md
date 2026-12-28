@@ -108,6 +108,7 @@ These measurements come from several builds on the 32 GB Yoga Slim 7x 83ED.
 - **Battery**. After a cold boot on 5.55d, health read Normal, maximum capacity was visible and `powerd` restored the 80% stop and 75% resume thresholds. With PowerLog enabled and SMC polling disabled, `PerfPowerServices` averaged 0.013% CPU over 301 seconds and battery records appeared. The 24-hour chart and repeated lid sleep cycles await verification.
 - **Camera**. A real scene yielded 294 frames in 10 seconds. The CMIO extension delivered frames to Photo Booth and FaceTime. In two shutter cycles in Photo Booth on 5.52k the sensor powered down, the light went off and the stream went black. Reopening restored capture. Call quality and image quality await verification.
 - **Hexagon**. The `cr_td` detection stage took 53.7 ms. After AIR metadata caching, warm median Live Text times on two images were 837 / 818 ms. Moving `cj_v3` W450 and W1000 to the NPU brought these to 832 / 816 ms. Both outputs differed from the reference and still had recognition errors. The Live Text times cover the entire mixed pipeline.
+- **HEIC pictures**. Preview used to take about 4 seconds to open a 4032×4032 HEIC: a VideoToolbox shader was over the compile budget and was tried 14 times. With a larger budget it compiles, in about 2.3 seconds the first time in each app and about 30 ms from the disk cache after that. Eight turns and flips match an M4 Pro byte for byte.
 
 ### Microbenchmarks and smoothness
 
