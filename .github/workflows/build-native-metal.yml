@@ -1,0 +1,293 @@
+name: Build NativeAdrenoMetalV2 bundle (X1-85, arm64e)
+
+# Round 60 / Plan A: build the upstream NativeAdrenoMetalV2.bundle on a standard
+# GitHub-hosted Apple Silicon runner. Public repositories use standard runners for
+# free; do NOT switch to a larger runner (those are billed even on public repos).
+# Refreshed for upstream main 287888cab4aa6b9285dd2ace34a462cb0f1e3ffe (2026-12-28):
+# NativeMetal f884d7e + v59 + compat + six NativeMetal-x1e-fix-*.patch fixes,
+# Mesa 85fda3b + ir3/loop-fmad fixes. The cache key prefix is bumped to r64 so the
+# runner rebuilds src/ with the new fix patches instead of reusing the r60 tree.
+#
+# The upstream scripts expect an SSH-reachable Mac ($MAC_HOST). On the runner we
+# provide tiny ssh/scp shims for the pseudo-host "local-mac" that execute the
+# remote command and file copies locally, so the upstream scripts stay unmodified.
+
+on:
+  push:
+    branches:
+      - r60/native-metal
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-metal-r60
+  cancel-in-progress: false
+
+jobs:
+  build-bundle:
+    name: NativeAdrenoMetalV2.bundle (xcode-27, arm64)
+    runs-on: xcode-27
+    timeout-minutes: 120
+    steps:
+      - name: Checkout working branch
+        uses: actions/checkout@v4
+
+      - name: Diagnostics and Xcode selection
+        shell: bash
+        run: |
+          set -euo pipefail
+          INFO="$RUNNER_TEMP/build-info.txt"
+          mkdir -p "$RUNNER_TEMP/out"
+          {
+            echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "runner=${RUNNER_NAME:-unknown} image=${ImageOS:-unknown} image_version=${ImageVersion:-unknown}"
+            uname -a
+            sw_vers
+            echo "arch=$(uname -m)"
+            echo "--- installed Xcode apps ---"
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+          } | tee "$INFO"
+
+          # Prefer Xcode 27.3 when the image provides it; it ships the macOS 27.3 SDK.
+          if [ -d /Applications/Xcode_27.3.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.3.app/Contents/Developer
+          elif [ -d /Applications/Xcode_27.3.0.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.3.0.app/Contents/Developer
+          fi
+
+          {
+            echo "--- selected developer dir ---"
+            xcode-select -p
+            xcodebuild -version
+            echo "sdk_version=$(xcrun --sdk macosx --show-sdk-version)"
+            echo "sdk_path=$(xcrun --sdk macosx --show-sdk-path)"
+            clang --version | head -n 2
+            rustc --version || true
+            cargo --version || true
+            rustup --version || true
+            brew --version | head -n 1
+            df -h /
+          } | tee -a "$INFO"
+
+          SDK_VER="$(xcrun --sdk macosx --show-sdk-version)"
+          SDK_PATH="$(xcrun --sdk macosx --show-sdk-path)"
+          echo "SDK_VER=$SDK_VER SDK_PATH=$SDK_PATH"
+          if [ ! -d "$SDK_PATH/System/Library/PrivateFrameworks/IOGPU.framework" ]; then
+            echo "ERROR: selected SDK has no PrivateFrameworks/IOGPU.framework" >&2
+            exit 1
+          fi
+          # Upstream targets arm64e-apple-macos27.0; refuse an SDK older than 27.0.
+          case "$SDK_VER" in
+            27.*) ;;
+            *) echo "ERROR: SDK $SDK_VER is older than 27.0 required by the v59 build" >&2; exit 1 ;;
+          esac
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          BREW_PREFIX="$(brew --prefix)"
+          echo "BREW_PREFIX=$BREW_PREFIX"
+          brew update --quiet || true
+          # llvm-objcopy (the upstream script looks for llvm@22 first, then llvm).
+          brew install llvm@22 || brew install llvm
+          brew install bison meson ninja
+          brew install python@3.12 || brew install python
+          # Make sure Homebrew's python3 is the one the upstream script picks up.
+          if [ ! -x "$BREW_PREFIX/bin/python3" ]; then
+            brew link --force --overwrite python@3.12 || brew link --force --overwrite python
+          fi
+          "$BREW_PREFIX/bin/python3" --version
+          if [ -x "$BREW_PREFIX/opt/llvm@22/bin/llvm-objcopy" ]; then
+            "$BREW_PREFIX/opt/llvm@22/bin/llvm-objcopy" --version | head -n 1
+          else
+            "$BREW_PREFIX/opt/llvm/bin/llvm-objcopy" --version | head -n 1
+          fi
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup toolchain install nightly --component rust-src --profile minimal
+          rustup toolchain list
+          cargo +nightly --version
+
+      - name: Cache Mesa / NativeMetal build trees
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/x1e-native-metal/src
+            ~/x1e-native-metal/mesa
+            ~/x1e-native-metal/build-mesa-arm64e
+            ~/x1e-native-metal/venv
+          key: r64-native-metal-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/stage4-native-metal/patches/**', 'tools/stage4-native-metal/prepare-sources-on-mac.sh', 'tools/stage4-native-metal/build-bundle-on-mac.sh') }}
+          restore-keys: |
+            r64-native-metal-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Create local-mac ssh/scp shims
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$RUNNER_TEMP/bin"
+          mkdir -p "$BIN"
+
+          cat > "$BIN/ssh" <<'SH_EOF'
+          #!/bin/bash
+          # Only the pseudo-host "local-mac" is handled here; every other host goes
+          # to the real OpenSSH client.
+          real_ssh=/usr/bin/ssh
+          host=""
+          cmd=""
+          i=1
+          n=$#
+          while [ $i -le $n ]; do
+            a="${!i}"
+            case "$a" in
+              --) i=$((i+1)); host="${!i}"; i=$((i+1)); break ;;
+              -[bcdeIJLlmOoPpQRSWwFi]*)
+                case "$a" in
+                  -[bcdeIJLlmOoPpQRSWwFi]) i=$((i+2)); continue ;;
+                  *) i=$((i+1)); continue ;;
+                esac ;;
+              -*) i=$((i+1)); continue ;;
+              *) host="$a"; i=$((i+1)); break ;;
+            esac
+          done
+          if [ "$host" = "local-mac" ]; then
+            if [ $i -le $n ]; then cmd="${!i}"; fi
+            if [ -z "$cmd" ]; then exec /bin/bash -l; fi
+            exec /bin/bash -c "$cmd"
+          fi
+          exec "$real_ssh" "$@"
+          SH_EOF
+
+          cat > "$BIN/scp" <<'SH_EOF'
+          #!/bin/bash
+          # Translate scp operands prefixed with "local-mac:" into local cp calls.
+          real_scp=/usr/bin/scp
+          recursive=0
+          preserve=0
+          skip_next=0
+          operands=()
+          for a in "$@"; do
+            if [ $skip_next -eq 1 ]; then skip_next=0; continue; fi
+            case "$a" in
+              --) continue ;;
+              -[!-]*)
+                case "$a" in
+                  -i|-o|-P|-F|-S|-c|-l|-J|-D) skip_next=1 ;;
+                esac
+                case "$a" in *r*|*R*) recursive=1 ;; esac
+                case "$a" in *p*) preserve=1 ;; esac
+                continue ;;
+              -*) continue ;;
+              *) operands+=("$a") ;;
+            esac
+          done
+          use_local=0
+          mapped=()
+          for p in "${operands[@]}"; do
+            case "$p" in
+              local-mac:*)
+                use_local=1
+                p="${p#local-mac:}"
+                case "$p" in
+                  "~") p="$HOME" ;;
+                  "~/"*) p="$HOME/${p#\~/}" ;;
+                  /*) ;;
+                  *) p="$HOME/$p" ;;
+                esac
+                mapped+=("$p") ;;
+              *) mapped+=("$p") ;;
+            esac
+          done
+          if [ $use_local -eq 0 ]; then
+            exec "$real_scp" "$@"
+          fi
+          cp_args=()
+          [ $recursive -eq 1 ] && cp_args+=(-R)
+          [ $preserve -eq 1 ] && cp_args+=(-p)
+          exec /bin/cp "${cp_args[@]}" "${mapped[@]}"
+          SH_EOF
+
+          chmod +x "$BIN/ssh" "$BIN/scp"
+          "$BIN/ssh" local-mac 'echo shim-ssh-ok HOME=$HOME'
+          printf 'probe\n' > "$RUNNER_TEMP/shim-src.txt"
+          "$BIN/scp" -q "$RUNNER_TEMP/shim-src.txt" local-mac:~/shim-dst.txt
+          cat "$HOME/shim-dst.txt"
+          echo "$BIN" >> "$GITHUB_PATH"
+
+      - name: Prepare sources (NativeMetal f884d7e + v59/compat, Mesa 85fda3b + ir3 fixes)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          export MAC_HOST=local-mac
+          echo "== ssh $(command -v ssh) =="
+          bash tools/stage4-native-metal/prepare-sources-on-mac.sh 2>&1 | tee "$RUNNER_TEMP/prepare.log"
+
+      - name: Build NativeAdrenoMetalV2.bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          export MAC_HOST=local-mac
+          bash tools/stage4-native-metal/build-bundle-on-mac.sh 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Verify bundle and collect artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE="$HOME/x1e-native-metal/build-bundle/NativeAdrenoMetalV2.bundle"
+          EXE="$BUNDLE/Contents/MacOS/NativeAdrenoMetalV2"
+          OUT="$RUNNER_TEMP/out"
+          mkdir -p "$OUT"
+          {
+            echo "=== file ==="
+            file "$EXE"
+            echo "=== lipo -info ==="
+            lipo -info "$EXE" || true
+            echo "=== codesign verify ==="
+            codesign --verify --strict --verbose=4 "$BUNDLE"
+            echo "=== codesign dv ==="
+            codesign -dv --verbose=4 "$BUNDLE" 2>&1
+            echo "=== otool -L ==="
+            otool -L "$EXE"
+            echo "=== otool -l LC_BUILD_VERSION ==="
+            otool -l "$EXE" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN' || true
+            echo "=== Info.plist ==="
+            plutil -p "$BUNDLE/Contents/Info.plist"
+            echo "=== files ==="
+            find "$BUNDLE" -print | sort
+            ls -lh "$EXE"
+          } | tee "$RUNNER_TEMP/verify.txt"
+          cp "$RUNNER_TEMP/build-info.txt" "$RUNNER_TEMP/verify.txt" "$RUNNER_TEMP/prepare.log" "$RUNNER_TEMP/build.log" "$OUT/"
+          cp -R "$BUNDLE" "$OUT/"
+          tar -C "$OUT" -czf "$OUT/NativeAdrenoMetalV2.bundle.tar.gz" NativeAdrenoMetalV2.bundle
+          ( cd "$OUT" && find NativeAdrenoMetalV2.bundle -type f -print0 | sort -z | xargs -0 shasum -a 256 > SHA256SUMS.txt )
+          ( cd "$OUT" && shasum -a 256 NativeAdrenoMetalV2.bundle.tar.gz >> SHA256SUMS.txt )
+          cat "$OUT/SHA256SUMS.txt"
+          # Hard checks: must be arm64e, must not link Vulkan/Turnip/LLVM.
+          file "$EXE" | grep -q 'arm64e' || { echo "ERROR: not arm64e" >&2; exit 1; }
+          if otool -L "$EXE" | grep -Ei 'vulkan|turnip|libLLVM|metal2vulkan'; then
+            echo "ERROR: forbidden dynamic dependency" >&2; exit 1
+          fi
+          echo "BUNDLE_VERIFY_OK"
+
+      - name: Upload bundle artifact (3 days)
+        uses: actions/upload-artifact@v4
+        with:
+          name: NativeAdrenoMetalV2-r60-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: NativeAdrenoMetalV2-r60-logs-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/build-info.txt
+            ${{ runner.temp }}/prepare.log
+            ${{ runner.temp }}/build.log
+          retention-days: 3
+          if-no-files-found: warn

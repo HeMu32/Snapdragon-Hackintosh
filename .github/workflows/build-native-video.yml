@@ -1,0 +1,272 @@
+name: Build x1e-vt-encoderd (VPU33 daemon, universal arm64+arm64e)
+
+# Round 64: build the upstream native-video host daemon and the optional decoder
+# harness on a standard GitHub-hosted Apple Silicon runner (xcode-27) with the
+# runner's Xcode toolchain. Public repositories use standard runners for free.
+#
+# The upstream daemon script expects an SSH-reachable Mac ($MAC_HOST). On the runner
+# we provide the same tiny ssh/scp shims for the pseudo-host "local-mac" used by the
+# Metal workflow, so tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh
+# stays unmodified. vt_dec_e2e is compiled directly with clang++.
+
+on:
+  push:
+    branches:
+      - r60/native-metal
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: native-video-r64
+  cancel-in-progress: false
+
+jobs:
+  build-vpu:
+    name: x1e-vt-encoderd + vt_dec_e2e (xcode-27, universal)
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - name: Checkout working branch
+        uses: actions/checkout@v4
+
+      - name: Diagnostics and Xcode selection
+        shell: bash
+        run: |
+          set -euo pipefail
+          INFO="$RUNNER_TEMP/build-info.txt"
+          mkdir -p "$RUNNER_TEMP/out"
+          {
+            echo "date_utc=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "runner=${RUNNER_NAME:-unknown} image=${ImageOS:-unknown} image_version=${ImageVersion:-unknown}"
+            uname -a
+            sw_vers
+            echo "arch=$(uname -m)"
+            echo "--- installed Xcode apps ---"
+            ls -d /Applications/Xcode*.app 2>/dev/null || true
+          } | tee "$INFO"
+
+          # Prefer Xcode 27.3 when the image provides it; it ships the macOS 27.3 SDK.
+          if [ -d /Applications/Xcode_27.3.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.3.app/Contents/Developer
+          elif [ -d /Applications/Xcode_27.3.0.app ]; then
+            sudo xcode-select -s /Applications/Xcode_27.3.0.app/Contents/Developer
+          fi
+
+          {
+            echo "--- selected developer dir ---"
+            xcode-select -p
+            xcodebuild -version
+            echo "sdk_version=$(xcrun --sdk macosx --show-sdk-version)"
+            echo "sdk_path=$(xcrun --sdk macosx --show-sdk-path)"
+            clang++ --version | head -n 2
+            df -h /
+          } | tee -a "$INFO"
+
+          SDK_VER="$(xcrun --sdk macosx --show-sdk-version)"
+          echo "SDK_VER=$SDK_VER"
+          case "$SDK_VER" in
+            27.*) ;;
+            *) echo "ERROR: SDK $SDK_VER is older than 27.0 required by x1e-vt-encoderd" >&2; exit 1 ;;
+          esac
+
+      - name: Create local-mac ssh/scp shims
+        shell: bash
+        run: |
+          set -euo pipefail
+          BIN="$RUNNER_TEMP/bin"
+          mkdir -p "$BIN"
+
+          cat > "$BIN/ssh" <<'SH_EOF'
+          #!/bin/bash
+          # Only the pseudo-host "local-mac" is handled here; every other host goes
+          # to the real OpenSSH client.
+          real_ssh=/usr/bin/ssh
+          host=""
+          cmd=""
+          i=1
+          n=$#
+          while [ $i -le $n ]; do
+            a="${!i}"
+            case "$a" in
+              --) i=$((i+1)); host="${!i}"; i=$((i+1)); break ;;
+              -[bcdeIJLlmOoPpQRSWwFi]*)
+                case "$a" in
+                  -[bcdeIJLlmOoPpQRSWwFi]) i=$((i+2)); continue ;;
+                  *) i=$((i+1)); continue ;;
+                esac ;;
+              -*) i=$((i+1)); continue ;;
+              *) host="$a"; i=$((i+1)); break ;;
+            esac
+          done
+          if [ "$host" = "local-mac" ]; then
+            if [ $i -le $n ]; then cmd="${!i}"; fi
+            if [ -z "$cmd" ]; then exec /bin/bash -l; fi
+            exec /bin/bash -c "$cmd"
+          fi
+          exec "$real_ssh" "$@"
+          SH_EOF
+
+          cat > "$BIN/scp" <<'SH_EOF'
+          #!/bin/bash
+          # Translate scp operands prefixed with "local-mac:" into local cp calls.
+          real_scp=/usr/bin/scp
+          recursive=0
+          preserve=0
+          skip_next=0
+          operands=()
+          for a in "$@"; do
+            if [ $skip_next -eq 1 ]; then skip_next=0; continue; fi
+            case "$a" in
+              --) continue ;;
+              -[!-]*)
+                case "$a" in
+                  -i|-o|-P|-F|-S|-c|-l|-J|-D) skip_next=1 ;;
+                esac
+                case "$a" in *r*|*R*) recursive=1 ;; esac
+                case "$a" in *p*) preserve=1 ;; esac
+                continue ;;
+              -*) continue ;;
+              *) operands+=("$a") ;;
+            esac
+          done
+          use_local=0
+          mapped=()
+          for p in "${operands[@]}"; do
+            case "$p" in
+              local-mac:*)
+                use_local=1
+                p="${p#local-mac:}"
+                case "$p" in
+                  "~") p="$HOME" ;;
+                  "~/"*) p="$HOME/${p#\~/}" ;;
+                  /*) ;;
+                  *) p="$HOME/$p" ;;
+                esac
+                mapped+=("$p") ;;
+              *) mapped+=("$p") ;;
+            esac
+          done
+          if [ $use_local -eq 0 ]; then
+            exec "$real_scp" "$@"
+          fi
+          cp_args=()
+          [ $recursive -eq 1 ] && cp_args+=(-R)
+          [ $preserve -eq 1 ] && cp_args+=(-p)
+          exec /bin/cp "${cp_args[@]}" "${mapped[@]}"
+          SH_EOF
+
+          chmod +x "$BIN/ssh" "$BIN/scp"
+          "$BIN/ssh" local-mac 'echo shim-ssh-ok HOME=$HOME'
+          printf 'probe\n' > "$RUNNER_TEMP/shim-src.txt"
+          "$BIN/scp" -q "$RUNNER_TEMP/shim-src.txt" local-mac:~/shim-dst.txt
+          cat "$HOME/shim-dst.txt"
+          echo "$BIN" >> "$GITHUB_PATH"
+
+      - name: Build x1e-vt-encoderd (upstream build-daemon-on-mac.sh)
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+          export MAC_HOST=local-mac
+          bash tools/stage1-kc/native-video/daemon/build-daemon-on-mac.sh 2>&1 | tee "$RUNNER_TEMP/build-daemon.log"
+          DAEMON="build/stage5-video/x1e-vt-encoderd"
+          test -x "$DAEMON"
+          echo "== upstream script output =="
+          file "$DAEMON"
+          lipo -info "$DAEMON"
+
+      - name: Build vt_dec_e2e decoder harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT="$PWD/build/stage5-video"
+          cd tools/stage1-kc/native-video
+          FLAGS=(-std=c++20 -fobjc-arc -O2 -Wall -Wextra -Wno-deprecated-declarations -I. -Idaemon)
+          FW=(-framework Foundation -framework IOKit -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework AVFoundation -framework CoreFoundation)
+          {
+            echo "== clang++ arm64 =="
+            clang++ -arch arm64 "${FLAGS[@]}" "${FW[@]}" daemon/vt_dec_e2e.mm -o "$OUT/vt_dec_e2e.arm64"
+            echo "== clang++ arm64e =="
+            clang++ -arch arm64e "${FLAGS[@]}" "${FW[@]}" daemon/vt_dec_e2e.mm -o "$OUT/vt_dec_e2e.arm64e"
+            echo "== lipo =="
+            lipo -create "$OUT/vt_dec_e2e.arm64" "$OUT/vt_dec_e2e.arm64e" -output "$OUT/vt_dec_e2e"
+            echo "== codesign =="
+            codesign --force --sign - --timestamp=none --identifier org.x1e.vt-dec-e2e "$OUT/vt_dec_e2e"
+            codesign --verify --strict --verbose=4 "$OUT/vt_dec_e2e"
+            file "$OUT/vt_dec_e2e"
+            lipo -info "$OUT/vt_dec_e2e"
+          } 2>&1 | tee "$RUNNER_TEMP/build-e2e.log"
+
+      - name: Sign daemon with update.py identifier and verify
+        shell: bash
+        run: |
+          set -euo pipefail
+          DAEMON="build/stage5-video/x1e-vt-encoderd"
+          E2E="build/stage5-video/vt_dec_e2e"
+          PLIST="tools/stage1-kc/native-video/daemon/com.x1e.vt-encoderd.plist"
+          OUT="$RUNNER_TEMP/out"
+          {
+            echo "=== re-sign daemon with update.py identifier ==="
+            codesign --force --sign - --timestamp=none --identifier org.x1e.vt-encoderd "$DAEMON"
+            echo "=== codesign verify daemon ==="
+            codesign --verify --strict --verbose=4 "$DAEMON"
+            echo "=== codesign dv daemon ==="
+            codesign -dv --verbose=4 "$DAEMON" 2>&1
+            echo "=== codesign verify e2e ==="
+            codesign --verify --strict --verbose=4 "$E2E"
+            echo "=== codesign dv e2e ==="
+            codesign -dv --verbose=4 "$E2E" 2>&1
+            echo "=== file ==="
+            file "$DAEMON" "$E2E"
+            echo "=== lipo -info ==="
+            lipo -info "$DAEMON"
+            lipo -info "$E2E"
+            echo "=== otool -L daemon ==="
+            otool -L "$DAEMON"
+            echo "=== otool -L e2e ==="
+            otool -L "$E2E"
+            echo "=== otool -l LC_BUILD_VERSION daemon ==="
+            otool -l "$DAEMON" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN' || true
+            echo "=== otool -l LC_BUILD_VERSION e2e ==="
+            otool -l "$E2E" | grep -A4 -E 'LC_BUILD_VERSION|LC_VERSION_MIN' || true
+            echo "=== Info.plist (upstream data) ==="
+            plutil -p "$PLIST"
+            echo "=== files ==="
+            find build/stage5-video -maxdepth 1 -type f -print | sort
+            ls -lh "$DAEMON" "$E2E"
+          } | tee "$RUNNER_TEMP/verify.txt"
+          # Hard checks: universal arm64 + arm64e, no Vulkan/Turnip/LLVM.
+          lipo -info "$DAEMON" | grep -q 'arm64e' || { echo "ERROR: daemon is not universal with arm64e" >&2; exit 1; }
+          lipo -info "$E2E" | grep -q 'arm64e' || { echo "ERROR: e2e is not universal with arm64e" >&2; exit 1; }
+          if otool -L "$DAEMON" "$E2E" | grep -Ei 'vulkan|turnip|libLLVM|metal2vulkan'; then
+            echo "ERROR: forbidden dynamic dependency" >&2; exit 1
+          fi
+          cp "$DAEMON" "$E2E" "$PLIST" "$RUNNER_TEMP/build-info.txt" "$RUNNER_TEMP/build-daemon.log" "$RUNNER_TEMP/build-e2e.log" "$RUNNER_TEMP/verify.txt" "$OUT/"
+          ( cd "$OUT" && shasum -a 256 x1e-vt-encoderd vt_dec_e2e com.x1e.vt-encoderd.plist > SHA256SUMS.txt )
+          tar -C "$OUT" -czf "$OUT/x1e-vt-encoderd.tar.gz" x1e-vt-encoderd com.x1e.vt-encoderd.plist
+          ( cd "$OUT" && shasum -a 256 x1e-vt-encoderd.tar.gz >> SHA256SUMS.txt )
+          cat "$OUT/SHA256SUMS.txt"
+          echo "VPU_VERIFY_OK"
+
+      - name: Upload VPU artifact (3 days)
+        uses: actions/upload-artifact@v4
+        with:
+          name: x1e-vt-encoderd-r64-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/out/
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: x1e-vt-encoderd-r64-logs-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/build-info.txt
+            ${{ runner.temp }}/build-daemon.log
+            ${{ runner.temp }}/build-e2e.log
+            ${{ runner.temp }}/verify.txt
+          retention-days: 3
+          if-no-files-found: warn
